@@ -6,7 +6,7 @@
    if (x) { y; } */
 struct P { int x; int y; };          // 3: x, y, };
 
-int f(int n) {
+int f(int n) {                        // 1 (function definition)
     int s = 0;                        // 1
     for (int i = 0; i < n; ++i)       // 1 (for)
         s += i;                       // 1

@@ -1,0 +1,88 @@
+# stmtcount
+
+A lines-of-code counter that also counts statements. Unlike line counts,
+statement counts don't change when code is reformatted.
+
+Supported languages: C, C++, JavaScript, TypeScript, Python and Common Lisp.
+
+## Build
+
+Needs a C++17 compiler and nothing else.
+
+```sh
+make
+```
+
+## Usage
+
+```sh
+./stmtcount [-s] [-l lang] [file|directory ...]
+```
+
+- Directories are searched recursively for files with a known extension.
+- With no files, or `-`, it reads standard input.
+- `-s` prints only the totals.
+- `-l lang` forces the language: `c`, `cpp`, `js`, `ts`, `py` or `lisp`.
+  Standard input is treated as C unless you set this.
+
+Example:
+
+```
+$ ./stmtcount tests/sample.cpp tests/sample.py
+   lines    blank  comment     code    stmts     pp  lang    file
+      25        2        2       21       26      2  C/C++   tests/sample.cpp
+      23        1        4       18       15      0  Python  tests/sample.py
+      25        2        2       21       26      2  C/C++   subtotal (1 files)
+      23        1        4       18       15      0  Python  subtotal (1 files)
+      48        3        6       39       41      2  all     total (2 files)
+```
+
+`comment` counts lines that contain only comments. `pp` counts C/C++
+preprocessor directives, which are not included in `stmts`.
+
+## What counts as a statement
+
+**C, C++, JavaScript, TypeScript**
+
+- Each simple statement or declaration. Empty statements and the semicolons in
+  a `for (;;)` header don't count.
+- Each `if`, `for`, `while`, `switch`, `try` and `catch`. `else`, `do` and
+  `finally` don't count; a do-while loop counts once.
+- Each function, namespace or other braced definition.
+- In JavaScript and TypeScript, statements without semicolons are found using
+  an approximation of the automatic semicolon insertion rules.
+
+**Python**
+
+- Each simple statement, including each part of a line split by `;`.
+- Each compound statement header (`if`, `for`, `def`, `except`, ...), except
+  `else:` and `finally:`.
+- A string standing alone, such as a docstring, counts as a comment.
+
+**Common Lisp**
+
+- Lisp has no statements, so each list that is code counts as one. Quoted data,
+  lambda lists, `let` binding lists, `cond`/`case` clauses and declarations
+  don't count. Init forms inside bindings do.
+
+## Limitations
+
+The program scans tokens and does not fully parse the code, so some counts are
+approximate:
+
+- Text inside JSX/TSX markup can be miscounted.
+- `static struct { ... } a;` in C/C++ counts the declaration twice. Without the
+  leading qualifier it is counted correctly.
+- Lisp macros it doesn't know are treated as ordinary forms, so every list
+  inside them counts.
+- The contents of `defclass`, `defstruct` and `define-condition` are not
+  examined; each counts as one form.
+
+## Tests
+
+`make test` runs the program on the samples in `tests/`, whose comments give the
+expected counts. It prints the results but does not compare them automatically.
+
+## License
+
+BSD 2-Clause. See [LICENSE](LICENSE).
