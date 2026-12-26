@@ -17,7 +17,7 @@
 The
 .Nm
 utility counts lines of code and statements in C, C++, JavaScript, TypeScript,
-Python and Common Lisp source files.
+Python, Rust and Common Lisp source files.
 Unlike line counts, statement counts do not change when code is reformatted.
 .Pp
 Each
@@ -42,7 +42,8 @@ which is one of
 .Cm cpp ,
 .Cm js ,
 .Cm ts ,
-.Cm py
+.Cm py ,
+.Cm rs
 or
 .Cm lisp .
 By default the language is taken from the file extension, and the standard
@@ -114,6 +115,32 @@ counts as one, except
 and
 .Ql finally .
 A string standing alone, such as a docstring, is counted as a comment.
+.Ss Counting rules for Rust
+Each item, such as
+.Ql fn ,
+.Ql struct ,
+.Ql impl
+or
+.Ql use ,
+counts as one, and so does each
+.Ql let
+and each expression statement, including the final expression of a block.
+.Pp
+Each
+.Ql if ,
+.Ql while ,
+.Ql for ,
+.Ql loop
+and
+.Ql match
+counts as one, also when used inside another expression.
+.Ql else
+and plain or
+.Ql unsafe
+blocks do not count.
+.Pp
+Each match arm body that is an expression without braces counts as one.
+Fields, enum variants, match guards and attributes do not count.
 .Ss Counting rules for Common Lisp
 Each list that is code counts as one.
 Quoted data, lambda lists,
@@ -136,6 +163,8 @@ These file name extensions are recognized, regardless of case:
 .Pa .ts .mts .cts .tsx
 .It Python
 .Pa .py .pyw .pyi
+.It Rust
+.Pa .rs
 .It Common Lisp
 .Pa .lisp .lsp .cl .asd
 .El
@@ -176,6 +205,11 @@ Text inside JSX or TSX markup can be miscounted.
 .Ql static struct { ... } a\&;
 in C and C++ counts the declaration twice.
 Without the leading qualifier it is counted correctly.
+.It
+Rust macro input is not examined: a macro call in a statement adds nothing
+beyond that statement.
+.It
+A Rust closure body counts only if it is in braces.
 .It
 Unknown Lisp macros are treated as ordinary forms, so every list inside them
 counts.

@@ -2,7 +2,7 @@
 //
 // Works like a lines-of-code counter, but in addition to physical lines it
 // counts *statements*, which do not depend on formatting style.
-// Supported: C, C++, JavaScript, TypeScript, Python, Common Lisp.
+// Supported: C, C++, JavaScript, TypeScript, Python, Rust, Common Lisp.
 //
 // What counts as one statement:
 //
@@ -22,6 +22,13 @@
 //   * Each compound statement header (if, elif, for, while, try, except, with,
 //     def, class, match, case, ...), except bare else: / finally:.
 //   * A string literal standing alone (docstring) is counted as a comment.
+//
+//  Rust
+//   * Each item (fn, struct, enum, impl, trait, mod, use, const, ...), let and
+//     expression statement, including a block's final expression without ';'.
+//   * Each if, while, for, loop, match, also when used inside an expression.
+//   * Each match arm whose body is an expression not in braces.
+//   * Fields, enum variants, attributes and macro input do not count.
 //
 //  Common Lisp
 //   * Each evaluated form, i.e. each list that is code. Quoted data, lambda
@@ -47,7 +54,7 @@
 namespace fs = std::filesystem;
 using StrSet = std::set<std::string>;
 
-enum class Lang { None, C, JS, TS, Python, Lisp };
+enum class Lang { None, C, JS, TS, Python, Rust, Lisp };
 
 static const char* langName(Lang l) {
     switch (l) {
@@ -55,6 +62,7 @@ static const char* langName(Lang l) {
         case Lang::JS: return "JS";
         case Lang::TS: return "TS";
         case Lang::Python: return "Python";
+        case Lang::Rust: return "Rust";
         case Lang::Lisp: return "Lisp";
         default: return "?";
     }
@@ -572,6 +580,329 @@ static long countPython(const std::vector<Token>& t) {
 }
 
 // ---------------------------------------------------------------------------
+// Rust lexer and statement counter.
+// ---------------------------------------------------------------------------
+class RustLexer : public Scanner {
+public:
+    using Scanner::Scanner;
+
+    std::vector<Token> run() {
+        if (s.compare(0, 2, "#!") == 0 && peek(2) != '[') lineComment(2, false);  // shebang
+        while (i < n) {
+            char c = s[i];
+            if (c == '\n') { newline(); ++i; continue; }
+            if (isSpace(c)) { ++i; continue; }
+            if (c == '/' && peek(1) == '/') { lineComment(2, false); continue; }
+            if (c == '/' && peek(1) == '*') { nestedComment(); continue; }
+
+            markCode();
+            if (isIdentStart(c)) identOrPrefixedLiteral();
+            else if (isDigit(c)) number();
+            else if (c == '"') { string(); push(Kind::Literal, "\"\""); }
+            else if (c == '\'') charOrLifetime();
+            else if (s.compare(i, 3, "..=") == 0) { push(Kind::Punct, "..="); i += 3; }
+            else op();
+        }
+        return withoutAttributes();
+    }
+
+private:
+    void nestedComment() {  // "/* ... */", nestable
+        int depth = 0;
+        while (i < n) {
+            if (s[i] == '\n') { newline(); ++i; continue; }
+            if (!isSpace(s[i])) markComment();
+            if (s[i] == '/' && peek(1) == '*') { ++depth; i += 2; continue; }
+            if (s[i] == '*' && peek(1) == '/') { i += 2; if (--depth == 0) return; continue; }
+            ++i;
+        }
+    }
+
+    void string() {  // "...", may span lines
+        ++i;
+        while (i < n && s[i] != '"') {
+            if (s[i] == '\\') ++i;
+            if (i < n && s[i] == '\n') { newline(); markCode(); }
+            ++i;
+        }
+        i = std::min(n, i + 1);
+    }
+
+    void identOrPrefixedLiteral() {
+        size_t start = i;
+        while (i < n && isIdentChar(s[i])) ++i;
+        std::string id = s.substr(start, i - start);
+        if (id == "r" || id == "br" || id == "cr") {
+            size_t j = i;
+            while (j < n && s[j] == '#') ++j;
+            if (j < n && s[j] == '"') {  // r#"..."#
+                std::string close = "\"" + std::string(j - i, '#');
+                size_t end = s.find(close, j + 1);
+                end = (end == std::string::npos) ? n : end + close.size();
+                for (; i < end; ++i)
+                    if (s[i] == '\n') { newline(); markCode(); }
+                push(Kind::Literal, "\"\"");
+                return;
+            }
+            if (id == "r" && j == i + 1 && isIdentStart(peek(1))) {  // raw identifier r#type
+                ++i;
+                while (i < n && isIdentChar(s[i])) ++i;
+                push(Kind::Ident, s.substr(start, i - start));
+                return;
+            }
+        }
+        if ((id == "b" || id == "c") && peek(0) == '"') { string(); push(Kind::Literal, "\"\""); return; }
+        if (id == "b" && peek(0) == '\'') { quoted(); push(Kind::Literal, "''"); return; }
+        push(Kind::Ident, id);
+    }
+
+    void number() {
+        while (i < n) {
+            char c = s[i];
+            if ((c == 'e' || c == 'E') && (peek(1) == '+' || peek(1) == '-') && isDigit(peek(2))) { i += 2; continue; }
+            if (isIdentChar(c) || (c == '.' && isDigit(peek(1)))) { ++i; continue; }  // not the ranges in 1..2
+            break;
+        }
+        push(Kind::Literal, "0");
+    }
+
+    // 'x' is a character, 'x without closing quote a lifetime or loop label.
+    void charOrLifetime() {
+        size_t len = 1;
+        while (len < 4 && (static_cast<unsigned char>(peek(1 + len)) & 0xC0) == 0x80) ++len;  // UTF-8
+        if (peek(1) == '\\' || peek(1 + len) == '\'') {
+            if (peek(1) == '\'') ++i;
+            quoted();
+            push(Kind::Literal, "''");
+            return;
+        }
+        size_t start = i++;
+        while (i < n && isIdentChar(s[i])) ++i;
+        push(Kind::Literal, s.substr(start, i - start));
+    }
+
+    // Drops #[...] and #![...]; attributes are code, but not statements.
+    std::vector<Token> withoutAttributes() const {
+        std::vector<Token> out;
+        for (size_t k = 0; k < toks.size(); ++k) {
+            if (toks[k].text == "#") {
+                size_t j = k + 1;
+                if (j < toks.size() && toks[j].text == "!") ++j;
+                if (j < toks.size() && toks[j].text == "[") {
+                    int depth = 0;
+                    for (; j < toks.size(); ++j) {
+                        if (toks[j].text == "[") ++depth;
+                        else if (toks[j].text == "]" && --depth == 0) break;
+                    }
+                    k = j;
+                    continue;
+                }
+            }
+            out.push_back(toks[k]);
+        }
+        return out;
+    }
+};
+
+// Rust braces hold statements, match arms, fields or macro input, and blocks
+// are expressions, so this walks the nesting recursively.
+class RustCounter {
+public:
+    explicit RustCounter(std::vector<Token> tokens) : t(std::move(tokens)) {}
+
+    long run() {
+        while (p < t.size()) {
+            block();  // returns early only at an unbalanced '}'
+        }
+        return count;
+    }
+
+private:
+    std::vector<Token> t;
+    size_t p = 0;
+    long count = 0;
+
+    bool at(size_t k, const char* x) const { return k < t.size() && t[k].kind != Kind::Literal && t[k].text == x; }
+    bool is(const char* x) const { return at(p, x); }
+    bool isIdent(size_t k) const { return k < t.size() && t[k].kind == Kind::Ident; }
+    bool isOpener() const { return is("(") || is("[") || is("{"); }
+    bool isCloser() const { return is(")") || is("]") || is("}"); }
+    bool continues() const { return is(".") || is("?"); }  // "match x { ... }.foo()"
+    bool isControl() const {
+        return is("if") || is("while") || is("loop") || is("match") || (is("for") && !at(p + 1, "<"));
+    }
+    bool isName(size_t k) const {  // identifier that is not an expression keyword
+        static const StrSet kw = {"as", "async", "break", "const", "dyn", "else", "for", "if", "in", "let", "loop",
+                                  "match", "move", "mut", "ref", "return", "static", "try", "unsafe", "where",
+                                  "while", "yield"};
+        return isIdent(k) && !kw.count(t[k].text);
+    }
+
+    void skipBalanced() {  // from an opening bracket past its closing one
+        int depth = 0;
+        for (; p < t.size(); ++p) {
+            if (isOpener()) ++depth;
+            else if (isCloser() && --depth == 0) { ++p; return; }
+        }
+    }
+
+    // Skips a pattern up to the token x (or an enclosing closer).
+    void skipPattern(const char* x) {
+        while (p < t.size() && !is(x) && !isCloser()) {
+            if (isOpener()) skipBalanced();
+            else ++p;
+        }
+    }
+
+    // Statements up to and including the closing '}'; the '{' is already consumed.
+    void block() {
+        while (p < t.size()) {
+            if (is("}")) { ++p; return; }
+            if (isCloser()) { ++p; continue; }  // unbalanced
+            statement();
+        }
+    }
+
+    // Item header up to its body, which is walked if it holds items or statements.
+    void item(bool walkBody) {
+        ++count;
+        while (p < t.size() && !is("{") && !is(";") && !isCloser()) {
+            if (isOpener()) skipBalanced();
+            else ++p;
+        }
+        if (is(";")) ++p;
+        else if (is("{")) {
+            if (walkBody) { ++p; block(); }
+            else skipBalanced();
+        }
+    }
+
+    void statement() {
+        if (is(";")) { ++p; return; }
+
+        // Look past modifiers for the keyword that decides what this is.
+        size_t j = p;
+        bool ext = false;
+        for (;;) {
+            if (at(j, "pub")) {
+                ++j;
+                if (at(j, "(")) { while (j < t.size() && !at(j, ")")) ++j; ++j; }
+            } else if (at(j, "extern")) {
+                ext = true;
+                ++j;
+                if (j < t.size() && t[j].kind == Kind::Literal) ++j;
+            } else if (at(j, "unsafe") || at(j, "async") || at(j, "const") ||
+                       ((at(j, "default") || at(j, "safe")) && isIdent(j + 1))) {
+                ++j;
+            } else break;
+        }
+        if ((at(j, "fn") || at(j, "trait") || at(j, "mod")) && isIdent(j + 1)) { p = j; item(true); return; }
+        if (at(j, "impl") || (ext && at(j, "{"))) { p = j; item(true); return; }
+        if ((at(j, "struct") || at(j, "enum") || at(j, "union")) && isIdent(j + 1)) { p = j; item(false); return; }
+
+        // Macro invocation with braces, including macro_rules! name { ... }
+        j = p;
+        while (isName(j) || at(j, "::")) ++j;
+        if (j > p && at(j, "!")) {
+            ++j;
+            if (isIdent(j)) ++j;
+            if (at(j, "{")) {
+                ++count;
+                p = j;
+                skipBalanced();
+                if (continues()) expr(";");
+                return;
+            }
+        }
+        body(";");
+    }
+
+    // A statement or match arm body, ended by term or the enclosing '}'.
+    void body(const char* term) {
+        if (p + 1 < t.size() && t[p].kind == Kind::Literal && t[p].text.size() > 1 && t[p].text[0] == '\'' &&
+            at(p + 1, ":"))
+            p += 2;  // loop label
+        if (isControl()) {
+            control();
+            if (continues()) expr(term);
+            return;
+        }
+        size_t j = p;
+        while (at(j, "unsafe") || at(j, "async") || at(j, "const") || at(j, "move")) ++j;
+        if (at(j, "{")) {  // plain block: only its contents count
+            p = j + 1;
+            block();
+            if (continues()) { ++count; expr(term); }
+            return;
+        }
+        ++count;
+        expr(term);
+    }
+
+    // Walks an expression, counting control flow and blocks inside it. Stops
+    // after term, or before an unmatched closer. In the header of a control
+    // expression it also stops before the '{' of the body.
+    void expr(const char* term, bool header = false) {
+        bool arrow = false;  // seen "->": a following '{' is a closure body
+        while (p < t.size()) {
+            if (is(term)) { ++p; return; }
+            if (isCloser()) return;
+            if (isOpener()) {
+                bool macro = p >= 2 && at(p - 1, "!") && isName(p - 2);
+                if (macro || (p > 0 && at(p - 1, "::"))) { skipBalanced(); continue; }  // macro input, use tree
+                if (is("{")) {
+                    bool afterBar = p > 0 && (at(p - 1, "|") || at(p - 1, "||"));
+                    bool afterKw = p > 0 && (at(p - 1, "unsafe") || at(p - 1, "async") || at(p - 1, "move") ||
+                                             at(p - 1, "const"));
+                    if (header && !afterBar && !afterKw) return;
+                    bool structLiteral =
+                        !header && !arrow && p > 0 && (isName(p - 1) || at(p - 1, ">") || at(p - 1, ">>"));
+                    arrow = false;
+                    if (!structLiteral) { ++p; block(); continue; }
+                }
+                ++p;
+                expr("");
+                if (p < t.size()) ++p;
+                continue;
+            }
+            if (isControl()) { control(); continue; }
+            if (header && is("let")) { skipPattern("="); continue; }
+            if (is("->")) arrow = true;
+            else if (is("=") || is(",")) arrow = false;
+            ++p;
+        }
+    }
+
+    // if / while / for / loop / match, including else branches.
+    void control() {
+        ++count;
+        bool isIf = is("if"), isMatch = is("match"), isFor = is("for");
+        ++p;
+        if (isFor) skipPattern("in");
+        expr("", true);
+        if (!is("{")) return;
+        ++p;
+        if (isMatch) { arms(); return; }
+        block();
+        if (isIf && is("else")) {
+            ++p;
+            if (is("if")) control();
+            else if (is("{")) { ++p; block(); }
+        }
+    }
+
+    void arms() {
+        while (p < t.size()) {
+            skipPattern("=>");  // includes any guard
+            if (!is("=>")) { if (p < t.size()) ++p; return; }
+            ++p;
+            body(",");
+            if (is(",")) ++p;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Common Lisp reader and form counter.
 // ---------------------------------------------------------------------------
 struct Node {
@@ -812,6 +1143,12 @@ static Counts analyze(std::string src, Lang lang) {
             flags = lx.flags;
             break;
         }
+        case Lang::Rust: {
+            RustLexer lx(src);
+            c.stmts = RustCounter(lx.run()).run();
+            flags = lx.flags;
+            break;
+        }
         case Lang::Lisp: {
             LispReader rd(src);
             for (const Node& form : rd.run()) c.stmts += walkLisp(form, false);
@@ -845,6 +1182,7 @@ static Lang langFromName(const std::string& name) {
         {"c", Lang::C}, {"cpp", Lang::C}, {"c++", Lang::C}, {"cxx", Lang::C},
         {"js", Lang::JS}, {"javascript", Lang::JS}, {"ts", Lang::TS}, {"typescript", Lang::TS},
         {"py", Lang::Python}, {"python", Lang::Python},
+        {"rs", Lang::Rust}, {"rust", Lang::Rust},
         {"lisp", Lang::Lisp}, {"cl", Lang::Lisp}, {"commonlisp", Lang::Lisp}};
     auto it = names.find(lower(name));
     return it == names.end() ? Lang::None : it->second;
@@ -859,6 +1197,7 @@ static Lang langFromPath(const fs::path& p) {
         {".js", Lang::JS}, {".mjs", Lang::JS}, {".cjs", Lang::JS}, {".jsx", Lang::JS},
         {".ts", Lang::TS}, {".mts", Lang::TS}, {".cts", Lang::TS}, {".tsx", Lang::TS},
         {".py", Lang::Python}, {".pyw", Lang::Python}, {".pyi", Lang::Python},
+        {".rs", Lang::Rust},
         {".lisp", Lang::Lisp}, {".lsp", Lang::Lisp}, {".cl", Lang::Lisp}, {".asd", Lang::Lisp}};
     auto it = exts.find(lower(p.extension().string()));
     return it == exts.end() ? Lang::None : it->second;
@@ -877,11 +1216,11 @@ static void printRow(const Counts& c, const char* lang, const std::string& name)
 static void usage(const char* prog) {
     std::fprintf(stderr,
         "usage: %s [-s] [-l lang] [file|directory ...]\n"
-        "  Counts lines and statements in C, C++, JavaScript, TypeScript, Python and\n"
-        "  Common Lisp sources. The language comes from the file extension.\n"
+        "  Counts lines and statements in C, C++, JavaScript, TypeScript, Python,\n"
+        "  Rust and Common Lisp sources. The language comes from the file extension.\n"
         "  Directories are searched recursively; no files (or \"-\") reads stdin.\n"
         "  -s        print only the totals\n"
-        "  -l lang   force the language: c, cpp, js, ts, py, lisp (default for stdin: c)\n"
+        "  -l lang   force the language: c, cpp, js, ts, py, rs, lisp (default for stdin: c)\n"
         "Columns: lines, blank, comment(-only) lines, code lines, statements,\n"
         "         preprocessor directives (C/C++). For Lisp, stmts counts code forms.\n",
         prog);

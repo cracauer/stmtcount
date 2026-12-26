@@ -3,7 +3,8 @@
 A lines-of-code counter that also counts statements. Unlike line counts,
 statement counts don't change when code is reformatted.
 
-Supported languages: C, C++, JavaScript, TypeScript, Python and Common Lisp.
+Supported languages: C, C++, JavaScript, TypeScript, Python, Rust and
+Common Lisp.
 
 ## Build
 
@@ -32,7 +33,8 @@ This installs the program and its manual page, `stmtcount(1)`, under
 - Directories are searched recursively for files with a known extension.
 - With no files, or `-`, it reads standard input.
 - `-s` prints only the totals.
-- `-l lang` forces the language: `c`, `cpp`, `js`, `ts`, `py` or `lisp`.
+- `-l lang` forces the language: `c`, `cpp`, `js`, `ts`, `py`, `rs` or
+  `lisp`.
   Standard input is treated as C unless you set this.
 
 Example:
@@ -69,6 +71,15 @@ preprocessor directives, which are not included in `stmts`.
   `else:` and `finally:`.
 - A string standing alone, such as a docstring, counts as a comment.
 
+**Rust**
+
+- Each item (`fn`, `struct`, `enum`, `impl`, `trait`, `mod`, `use`, ...), each
+  `let`, and each expression statement, including a block's final expression.
+- Each `if`, `while`, `for`, `loop` and `match`, also when used inside another
+  expression. `else` and plain or `unsafe` blocks don't count.
+- Each match arm body that is an expression without braces.
+- Fields, enum variants, match guards and attributes don't count.
+
 **Common Lisp**
 
 - Lisp has no statements, so each list that is code counts as one. Quoted data,
@@ -83,6 +94,9 @@ approximate:
 - Text inside JSX/TSX markup can be miscounted.
 - `static struct { ... } a;` in C/C++ counts the declaration twice. Without the
   leading qualifier it is counted correctly.
+- Rust macro input is not examined, so `println!(...)` counts as one statement
+  and a `macro_rules!` definition as one item.
+- A Rust closure body counts only if it is in braces.
 - Lisp macros it doesn't know are treated as ordinary forms, so every list
   inside them counts.
 - The contents of `defclass`, `defstruct` and `define-condition` are not
