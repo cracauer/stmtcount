@@ -2,7 +2,8 @@
 //
 // Works like a lines-of-code counter, but in addition to physical lines it
 // counts *statements*, which do not depend on formatting style.
-// Supported: C, C++, JavaScript, TypeScript, Python, Rust, Common Lisp.
+// Supported: C, C++, JavaScript, TypeScript, Python, Rust, Go,
+// Common Lisp, Scheme.
 //
 // What counts as one statement:
 //
@@ -30,7 +31,13 @@
 //   * Each match arm whose body is an expression not in braces.
 //   * Fields, enum variants, attributes and macro input do not count.
 //
-//  Common Lisp
+//  Go
+//   * Each statement and declaration; in a grouped declaration such as
+//     import ( ... ), each entry instead of the group.
+//   * Each if, for, switch, select, but not the parts of its header, nor else.
+//   * Struct fields, interface methods, case labels and labels do not count.
+//
+//  Common Lisp and Scheme
 //   * Each evaluated form, i.e. each list that is code. Quoted data, lambda
 //     lists, let bindings, cond/case clauses and declarations are not forms;
 //     the init forms inside bindings are.
@@ -54,7 +61,7 @@
 namespace fs = std::filesystem;
 using StrSet = std::set<std::string>;
 
-enum class Lang { None, C, JS, TS, Python, Rust, Lisp };
+enum class Lang { None, C, JS, TS, Python, Rust, Go, Lisp, Scheme };
 
 static const char* langName(Lang l) {
     switch (l) {
@@ -63,7 +70,9 @@ static const char* langName(Lang l) {
         case Lang::TS: return "TS";
         case Lang::Python: return "Python";
         case Lang::Rust: return "Rust";
+        case Lang::Go: return "Go";
         case Lang::Lisp: return "Lisp";
+        case Lang::Scheme: return "Scheme";
         default: return "?";
     }
 }
@@ -903,7 +912,220 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Common Lisp reader and form counter.
+// Go lexer and statement counter.
+// ---------------------------------------------------------------------------
+class GoLexer : public Scanner {
+public:
+    using Scanner::Scanner;
+
+    // Inserts the ';' tokens that Go's grammar puts at line ends.
+    std::vector<Token> run() {
+        while (i < n) {
+            char c = s[i];
+            if (c == '\n') { autoSemicolon(); newline(); ++i; continue; }
+            if (isSpace(c)) { ++i; continue; }
+            if (c == '/' && peek(1) == '/') { lineComment(2, false); continue; }
+            if (c == '/' && peek(1) == '*') {
+                size_t line = flags.size();
+                blockComment();
+                if (flags.size() > line) autoSemicolon();
+                continue;
+            }
+            markCode();
+            if (isIdentStart(c)) {
+                size_t start = i;
+                while (i < n && isIdentChar(s[i])) ++i;
+                push(Kind::Ident, s.substr(start, i - start));
+            } else if (isDigit(c) || (c == '.' && isDigit(peek(1)))) {
+                while (i < n) {
+                    char d = s[i];
+                    if ((d == 'e' || d == 'E' || d == 'p' || d == 'P') && (peek(1) == '+' || peek(1) == '-')) i += 2;
+                    else if (isIdentChar(d) || d == '.') ++i;
+                    else break;
+                }
+                push(Kind::Literal, "0");
+            } else if (c == '"' || c == '\'') {
+                quoted();
+                push(Kind::Literal, "\"\"");
+            } else if (c == '`') {
+                for (++i; i < n && s[i] != '`'; ++i)
+                    if (s[i] == '\n') { newline(); markCode(); }
+                i = std::min(n, i + 1);
+                push(Kind::Literal, "``");
+            } else {
+                op();
+            }
+        }
+        autoSemicolon();
+        return std::move(toks);
+    }
+
+private:
+    void autoSemicolon() {
+        if (toks.empty()) return;
+        const Token& last = toks.back();
+        static const StrSet enders = {"++", "--", ")", "]", "}"};
+        static const StrSet nonEnders = {"case", "chan", "const", "default", "defer", "else", "for", "func", "go",
+                                         "goto", "if", "import", "interface", "map", "package", "range", "select",
+                                         "struct", "switch", "type", "var"};
+        if (last.kind == Kind::Literal || (last.kind == Kind::Ident && !nonEnders.count(last.text)) ||
+            (last.kind == Kind::Punct && enders.count(last.text)))
+            push(Kind::Punct, ";");
+    }
+};
+
+class GoCounter {
+public:
+    explicit GoCounter(std::vector<Token> tokens) : t(std::move(tokens)) {}
+
+    long run() {
+        while (p < t.size()) {
+            if (isCloser()) ++p;  // unbalanced
+            else if (is("func")) function();
+            else statement();
+        }
+        return count;
+    }
+
+private:
+    std::vector<Token> t;
+    size_t p = 0;
+    long count = 0;
+
+    bool at(size_t k, const char* x) const { return k < t.size() && t[k].kind != Kind::Literal && t[k].text == x; }
+    bool is(const char* x) const { return at(p, x); }
+    bool isIdent() const { return p < t.size() && t[p].kind == Kind::Ident; }
+    bool isOpener() const { return is("(") || is("[") || is("{"); }
+    bool isCloser() const { return is(")") || is("]") || is("}"); }
+
+    // Can an operand (as opposed to an operator, index or call) start at p?
+    bool operandExpected() const {
+        if (p == 0) return true;
+        const Token& q = t[p - 1];
+        if (q.kind == Kind::Literal) return false;
+        if (q.kind == Kind::Punct) return !(q.text == ")" || q.text == "]" || q.text == "}");
+        static const StrSet kw = {"case", "chan", "defer", "go", "if", "for", "range", "return", "switch"};
+        return kw.count(q.text) > 0;
+    }
+
+    void skipBalanced() {
+        int depth = 0;
+        for (; p < t.size(); ++p) {
+            if (isOpener()) ++depth;
+            else if (isCloser() && --depth == 0) { ++p; return; }
+        }
+    }
+
+    void block() {  // at '{'
+        ++p;
+        while (p < t.size()) {
+            if (is("}")) { ++p; return; }
+            if (isCloser()) ++p;  // unbalanced
+            else statement();
+        }
+    }
+
+    // Skips a type, so that a following '{' is known to open a literal.
+    void type() {
+        while (p < t.size()) {
+            if (is("*") || is("**") || is("<") || is("-") || is("chan")) ++p;  // *T, <-chan T
+            else if (is("[")) skipBalanced();
+            else if (is("map")) { ++p; if (is("[")) skipBalanced(); }
+            else break;
+        }
+        if (is("(")) skipBalanced();
+        else if (is("func")) { ++p; signature(); }
+        else if (is("struct") || is("interface")) { ++p; if (is("{")) skipBalanced(); }
+        else if (isIdent()) {
+            ++p;
+            while (is(".")) p += 2;
+            if (is("[")) skipBalanced();  // type arguments
+        }
+    }
+
+    void signature() {  // parameters and results
+        if (is("(")) skipBalanced();
+        if (isIdent() || is("(") || is("[") || is("*") || is("**") || (is("<") && at(p + 1, "-"))) type();
+    }
+
+    void function() {  // top-level function or method
+        ++count;
+        ++p;
+        if (is("(")) skipBalanced();  // receiver
+        if (isIdent()) ++p;
+        if (is("[")) skipBalanced();  // type parameters
+        signature();
+        if (is("{")) block();
+    }
+
+    void statement() {
+        if (is(";")) { ++p; return; }
+        if (is("{")) { block(); return; }
+        if (is("case") || is("default")) { ++p; expr(":"); return; }
+        if (isIdent() && at(p + 1, ":")) { p += 2; return; }  // label
+        if (is("if") || is("for") || is("switch") || is("select")) { control(); return; }
+        if ((is("import") || is("const") || is("var") || is("type")) && at(p + 1, "(")) {
+            p += 2;  // grouped declaration: each entry counts, not the group
+            while (p < t.size() && !isCloser()) {
+                if (is(";")) { ++p; continue; }
+                ++count;
+                expr(";");
+            }
+            if (p < t.size()) ++p;
+            return;
+        }
+        ++count;
+        expr(";");
+    }
+
+    void control() {
+        bool isIf = is("if");
+        ++count;
+        ++p;
+        expr("", true);
+        if (is("{")) block();
+        if (isIf && is("else")) {
+            ++p;
+            if (is("if")) control();
+            else if (is("{")) block();
+        }
+    }
+
+    // Walks an expression or declaration, counting the statements of function
+    // literals in it. Stops after term or before an unmatched closer; in the
+    // header of a control statement also before the '{' of the body.
+    void expr(const char* term, bool header = false) {
+        while (p < t.size()) {
+            if (is(term)) { ++p; return; }
+            if (isCloser()) return;
+            if (is("func")) {
+                ++p;
+                signature();
+                if (is("{")) block();
+            } else if ((is("[") || is("map") || is("struct") || is("interface")) && operandExpected()) {
+                type();
+                if (is("{")) group();  // literal such as []T{...}, valid in headers too
+            } else if (is("struct") || is("interface")) {
+                type();
+            } else if (is("{") && header) {
+                return;
+            } else if (isOpener()) {
+                group();
+            } else {
+                ++p;
+            }
+        }
+    }
+
+    void group() {  // bracketed expressions
+        ++p;
+        expr("");
+        if (p < t.size()) ++p;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Common Lisp and Scheme reader and form counter.
 // ---------------------------------------------------------------------------
 struct Node {
     enum Type { Atom, List, Quote, Backquote, Comma, Transparent } type = Atom;
@@ -913,14 +1135,15 @@ struct Node {
 
 class LispReader : public Scanner {
 public:
-    using Scanner::Scanner;
+    LispReader(std::string src, bool scheme) : Scanner(std::move(src)), scheme(scheme) {}
 
     std::vector<Node> run() {
         std::vector<Node> top;
+        if (s.compare(0, 2, "#!") == 0) scriptHeader();
         for (;;) {
             skipWs();
             if (i >= n) break;
-            if (s[i] == ')') { markCode(); ++i; continue; }  // unbalanced
+            if (isClose(s[i])) { markCode(); ++i; continue; }  // unbalanced
             Node nd;
             if (read(nd)) top.push_back(std::move(nd));
         }
@@ -928,9 +1151,25 @@ public:
     }
 
 private:
-    static bool isDelim(char c) {
-        return isSpace(c) || c == '\n' || c == '(' || c == ')' || c == '"' || c == '\'' || c == '`' ||
-               c == ',' || c == ';';
+    bool scheme;
+    bool discarding = false;  // inside a Scheme "#;" datum comment
+
+    void markCode() { if (discarding) markComment(); else Scanner::markCode(); }
+
+    // Scheme dialects also accept [ ] and { } as parentheses.
+    bool isOpen(char c) const { return c == '(' || (scheme && (c == '[' || c == '{')); }
+    bool isClose(char c) const { return c == ')' || (scheme && (c == ']' || c == '}')); }
+    bool isDelim(char c) const {
+        if (isSpace(c) || c == '\n' || isOpen(c) || isClose(c) || c == '"' || c == ';') return true;
+        return !scheme && (c == '\'' || c == '`' || c == ',');  // Scheme allows names like x'
+    }
+
+    void scriptHeader() {  // "#!/bin/sh ..." line, or Guile's "#! ... !#"
+        size_t end = scheme ? s.find("\n!#") : std::string::npos;
+        if (end == std::string::npos) { lineComment(2, false); return; }
+        markComment();
+        for (end += 3; i < end; ++i)
+            if (s[i] == '\n') { newline(); markComment(); }
     }
 
     void skipWs() {
@@ -940,6 +1179,24 @@ private:
             else if (isSpace(c)) ++i;
             else if (c == ';') lineComment(1, false);
             else if (c == '#' && peek(1) == '|') nestedComment();
+            else if (scheme && c == '#' && peek(1) == '!' && (isSpace(peek(2)) || peek(2) == '\n') &&
+                     s.find("!#", i + 2) != std::string::npos) {  // Guile's #! ... !#
+                markComment();
+                for (size_t end = s.find("!#", i + 2) + 2; i < end; ++i) {
+                    if (s[i] == '\n') newline();
+                    else if (!isSpace(s[i])) markComment();
+                }
+            }
+            else if (scheme && c == '#' && peek(1) == ';') {
+                bool outer = discarding;
+                discarding = true;
+                markComment();
+                i += 2;
+                skipWs();
+                Node ignored;
+                if (i < n && !isClose(s[i])) read(ignored);
+                discarding = outer;
+            }
             else break;
         }
     }
@@ -979,20 +1236,20 @@ private:
         out.type = type;
         skipWs();
         Node kid;
-        if (i < n && s[i] != ')' && read(kid)) out.kids.push_back(std::move(kid));
+        if (i < n && !isClose(s[i]) && read(kid)) out.kids.push_back(std::move(kid));
         return true;
     }
 
     bool read(Node& out) {
         markCode();
         char c = s[i];
-        if (c == '(') {
+        if (isOpen(c)) {
             ++i;
             out.type = Node::List;
             for (;;) {
                 skipWs();
                 if (i >= n) break;
-                if (s[i] == ')') { markCode(); ++i; break; }
+                if (isClose(s[i])) { markCode(); ++i; break; }
                 Node kid;
                 if (read(kid)) out.kids.push_back(std::move(kid));
             }
@@ -1002,6 +1259,7 @@ private:
         if (c == '`') { ++i; return prefixed(out, Node::Backquote); }
         if (c == ',') { ++i; if (i < n && s[i] == '@') ++i; return prefixed(out, Node::Comma); }
         if (c == '"') { string(); out.atom = "\"\""; return true; }
+        if (c == '#' && scheme) return schemeHash(out);
         if (c == '#') {
             size_t j = i + 1;
             while (j < n && isDigit(s[j])) ++j;  // numeric argument, as in #2A
@@ -1030,6 +1288,26 @@ private:
         out.atom = s.substr(start, i - start);
         return true;
     }
+
+    bool schemeHash(Node& out) {
+        char d = peek(1);
+        out.atom = "#";
+        if (d == '\'' || d == '`') { i += 2; return prefixed(out, Node::Backquote); }  // syntax templates
+        if (d == ',') { i += peek(2) == '@' ? 3 : 2; return prefixed(out, Node::Comma); }
+        if (d == '\\') {  // character, possibly multibyte or a delimiter such as #\(
+            i = std::min(n, i + 3);
+            symbolChars();
+            return true;
+        }
+        size_t start = i++;
+        symbolChars();
+        std::string name = s.substr(start, i - start);
+        if (i < n && s[i] == '"' && name != "#t" && name != "#f") string();  // #rx"..."
+        else if (i < n && isOpen(s[i]) && name != "#t" && name != "#f" && name != "#true" && name != "#false" &&
+                 name.compare(0, 2, "#:") != 0)
+            return prefixed(out, Node::Quote);  // vectors: #( #u8(
+        return true;
+    }
 };
 
 static std::string headName(const Node& n) {
@@ -1041,83 +1319,142 @@ static std::string headName(const Node& n) {
     return h;
 }
 
-static long walkLisp(const Node& n, bool quoted);
+// Counts the forms that are code, skipping data and binding syntax.
+class FormCounter {
+public:
+    explicit FormCounter(bool scheme) : scheme(scheme) {}
 
-static long walkKids(const Node& n, size_t from, bool quoted = false) {
-    long c = 0;
-    for (size_t k = from; k < n.kids.size(); ++k) c += walkLisp(n.kids[k], quoted);
-    return c;
-}
-
-static long walkLisp(const Node& n, bool quoted) {
-    switch (n.type) {
-        case Node::Atom: return 0;
-        case Node::Quote: case Node::Backquote: return walkKids(n, 0, true);
-        case Node::Comma: return walkKids(n, 0, false);
-        case Node::Transparent: return walkKids(n, 0, quoted);
-        case Node::List: break;
-    }
-    if (quoted) return walkKids(n, 0, true);  // data; only ,unquoted parts are code
-
-    static const StrSet defLike = {"defun", "defmacro", "define-compiler-macro", "defgeneric", "deftype",
-                                   "define-modify-macro", "define-setf-expander"};
-    static const StrSet letLike = {"let", "let*", "prog", "prog*", "symbol-macrolet", "do", "do*"};
-    static const StrSet fletLike = {"flet", "labels", "macrolet"};
-    static const StrSet skipSecond = {"destructuring-bind", "multiple-value-bind", "with-slots", "with-accessors",
-                                      "lambda"};
-    static const StrSet dolistLike = {"dolist", "dotimes", "do-symbols", "do-external-symbols",
-                                      "do-all-symbols", "with-open-file", "with-open-stream",
-                                      "with-output-to-string", "with-input-from-string"};
-    static const StrSet caseLike = {"case", "ecase", "ccase", "typecase", "etypecase", "ctypecase"};
-    static const StrSet noCode = {"defclass", "defstruct", "defpackage", "in-package", "define-condition"};
-
-    const std::string h = headName(n);
-    const auto& k = n.kids;
-    auto isList = [&](size_t j) { return j < k.size() && k[j].type == Node::List; };
-
-    if (h == "declare" || h == "quote") return 0;
-    long c = 1;
-    if (noCode.count(h)) return c;
-    if (defLike.count(h)) return c + walkKids(n, 3);
-    if (h == "defmethod") {
-        size_t j = 2;
-        while (j < k.size() && k[j].type != Node::List) ++j;  // skip qualifiers
-        return c + walkKids(n, j + 1);
-    }
-    if (skipSecond.count(h)) return c + walkKids(n, 2);
-    if (letLike.count(h)) {
-        if (isList(1))
-            for (const Node& b : k[1].kids)
-                if (b.type == Node::List) c += walkKids(b, 1);  // init forms
-        size_t rest = 2;
-        if (h == "do" || h == "do*") {
-            if (isList(2)) c += walkKids(k[2], 0);  // end test clause
-            rest = 3;
+    long walk(const Node& n, bool quoted) const {
+        switch (n.type) {
+            case Node::Atom: return 0;
+            case Node::Quote: case Node::Backquote: return kids(n, 0, true);
+            case Node::Comma: return kids(n, 0, false);
+            case Node::Transparent: return kids(n, 0, quoted);
+            case Node::List: break;
         }
-        return c + walkKids(n, rest);
+        if (quoted) return kids(n, 0, true);  // data; only ,unquoted parts are code
+        return scheme ? schemeForm(n) : lispForm(n);
     }
-    if (fletLike.count(h)) {
-        if (isList(1))
-            for (const Node& d : k[1].kids)
-                if (d.type == Node::List) c += 1 + walkKids(d, 2);  // local function bodies
-        return c + walkKids(n, 2);
-    }
-    if (dolistLike.count(h)) {
-        if (isList(1)) c += walkKids(k[1], 1);
-        return c + walkKids(n, 2);
-    }
-    if (h == "cond") {
-        for (size_t j = 1; j < k.size(); ++j) c += isList(j) ? walkKids(k[j], 0) : walkLisp(k[j], false);
+
+private:
+    bool scheme;
+
+    long kids(const Node& n, size_t from, bool quoted = false) const {
+        long c = 0;
+        for (size_t k = from; k < n.kids.size(); ++k) c += walk(n.kids[k], quoted);
         return c;
     }
-    if (caseLike.count(h) || h == "handler-case") {
-        if (k.size() > 1) c += walkLisp(k[1], false);
-        for (size_t j = 2; j < k.size(); ++j)
-            if (isList(j)) c += (h == "handler-case") ? 1 + walkKids(k[j], 2) : walkKids(k[j], 1);
-        return c;
+
+    long lispForm(const Node& n) const {
+        static const StrSet defLike = {"defun", "defmacro", "define-compiler-macro", "defgeneric", "deftype",
+                                       "define-modify-macro", "define-setf-expander"};
+        static const StrSet letLike = {"let", "let*", "prog", "prog*", "symbol-macrolet", "do", "do*"};
+        static const StrSet fletLike = {"flet", "labels", "macrolet"};
+        static const StrSet skipSecond = {"destructuring-bind", "multiple-value-bind", "with-slots", "with-accessors",
+                                          "lambda"};
+        static const StrSet dolistLike = {"dolist", "dotimes", "do-symbols", "do-external-symbols",
+                                          "do-all-symbols", "with-open-file", "with-open-stream",
+                                          "with-output-to-string", "with-input-from-string"};
+        static const StrSet caseLike = {"case", "ecase", "ccase", "typecase", "etypecase", "ctypecase"};
+        static const StrSet noCode = {"defclass", "defstruct", "defpackage", "in-package", "define-condition"};
+
+        const std::string h = headName(n);
+        const auto& k = n.kids;
+        auto isList = [&](size_t j) { return j < k.size() && k[j].type == Node::List; };
+
+        if (h == "declare" || h == "quote") return 0;
+        long c = 1;
+        if (noCode.count(h)) return c;
+        if (defLike.count(h)) return c + kids(n, 3);
+        if (h == "defmethod") {
+            size_t j = 2;
+            while (j < k.size() && k[j].type != Node::List) ++j;  // skip qualifiers
+            return c + kids(n, j + 1);
+        }
+        if (skipSecond.count(h)) return c + kids(n, 2);
+        if (letLike.count(h)) {
+            if (isList(1))
+                for (const Node& b : k[1].kids)
+                    if (b.type == Node::List) c += kids(b, 1);  // init forms
+            size_t rest = 2;
+            if (h == "do" || h == "do*") {
+                if (isList(2)) c += kids(k[2], 0);  // end test clause
+                rest = 3;
+            }
+            return c + kids(n, rest);
+        }
+        if (fletLike.count(h)) {
+            if (isList(1))
+                for (const Node& d : k[1].kids)
+                    if (d.type == Node::List) c += 1 + kids(d, 2);  // local function bodies
+            return c + kids(n, 2);
+        }
+        if (dolistLike.count(h)) {
+            if (isList(1)) c += kids(k[1], 1);
+            return c + kids(n, 2);
+        }
+        if (h == "cond") {
+            for (size_t j = 1; j < k.size(); ++j) c += isList(j) ? kids(k[j], 0) : walk(k[j], false);
+            return c;
+        }
+        if (caseLike.count(h) || h == "handler-case") {
+            if (k.size() > 1) c += walk(k[1], false);
+            for (size_t j = 2; j < k.size(); ++j)
+                if (isList(j)) c += (h == "handler-case") ? 1 + kids(k[j], 2) : kids(k[j], 1);
+            return c;
+        }
+        return c + kids(n, 0);
     }
-    return c + walkKids(n, 0);
-}
+
+    long schemeForm(const Node& n) const {
+        static const StrSet defLike = {"define", "define*", "define-public", "define-values", "define-integrable",
+                                       "define-inline", "define-macro", "defmacro", "lambda", "lambda*", "receive",
+                                       "library", "define-library"};
+        static const StrSet letLike = {"let", "let*", "letrec", "letrec*", "let-values", "let*-values", "fluid-let",
+                                       "parameterize", "let-syntax", "letrec-syntax", "and-let*"};
+        static const StrSet clauses = {"case-lambda", "cond-expand"};
+        static const StrSet matchLike = {"case", "match"};
+        static const StrSet noCode = {"define-record-type", "define-structure", "define-module", "syntax-rules",
+                                      "define-syntax-rule", "import", "export", "use-modules", "include"};
+
+        std::string h = n.kids.empty() || n.kids[0].type != Node::Atom ? "" : n.kids[0].atom;
+        const auto& k = n.kids;
+        auto isList = [&](size_t j) { return j < k.size() && k[j].type == Node::List; };
+        // Sum over the lists among n's elements from j on, each walked from its own element "from".
+        auto each = [&](const Node& list, size_t j, size_t from) {
+            long c = 0;
+            for (; j < list.kids.size(); ++j)
+                if (list.kids[j].type == Node::List) c += kids(list.kids[j], from);
+            return c;
+        };
+
+        if (h == "quote" || h == "syntax" || h == "declare") return 0;
+        if (h == "quasiquote" || h == "quasisyntax") return kids(n, 1, true);
+        long c = 1;
+        if (noCode.count(h)) return c;
+        if (defLike.count(h)) return c + kids(n, 2);
+        if (h == "named-lambda" || h == "define-syntax") return c + kids(n, 2);
+        if (h == "module") return c + kids(n, 3);
+        if (letLike.count(h)) {
+            size_t b = (h == "let" && k.size() > 1 && k[1].type == Node::Atom) ? 2 : 1;  // named let
+            if (isList(b))
+                for (const Node& x : k[b].kids)
+                    if (x.type == Node::List) c += kids(x, x.kids.size() == 1 ? 0 : 1);  // init forms
+            return c + kids(n, b + 1);
+        }
+        if (h == "do") {
+            if (isList(1)) c += each(k[1], 0, 1);
+            if (isList(2)) c += kids(k[2], 0);  // end test clause
+            return c + kids(n, 3);
+        }
+        if (h == "cond") return c + each(n, 1, 0);
+        if (clauses.count(h)) return c + each(n, 1, 1);
+        if (matchLike.count(h)) return c + (k.size() > 1 ? walk(k[1], false) : 0) + each(n, 2, 1);
+        if (h == "syntax-case") return c + (k.size() > 1 ? walk(k[1], false) : 0) + each(n, 3, 1);
+        if (h == "guard") return c + (isList(1) ? each(k[1], 1, 0) : 0) + kids(n, 2);
+        return c + kids(n, 0);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Per-file analysis.
@@ -1149,9 +1486,17 @@ static Counts analyze(std::string src, Lang lang) {
             flags = lx.flags;
             break;
         }
-        case Lang::Lisp: {
-            LispReader rd(src);
-            for (const Node& form : rd.run()) c.stmts += walkLisp(form, false);
+        case Lang::Go: {
+            GoLexer lx(src);
+            c.stmts = GoCounter(lx.run()).run();
+            flags = lx.flags;
+            break;
+        }
+        case Lang::Lisp: case Lang::Scheme: {
+            bool scheme = lang == Lang::Scheme;
+            LispReader rd(src, scheme);
+            FormCounter counter(scheme);
+            for (const Node& form : rd.run()) c.stmts += counter.walk(form, false);
             flags = rd.flags;
             break;
         }
@@ -1183,6 +1528,7 @@ static Lang langFromName(const std::string& name) {
         {"js", Lang::JS}, {"javascript", Lang::JS}, {"ts", Lang::TS}, {"typescript", Lang::TS},
         {"py", Lang::Python}, {"python", Lang::Python},
         {"rs", Lang::Rust}, {"rust", Lang::Rust},
+        {"go", Lang::Go}, {"golang", Lang::Go}, {"scheme", Lang::Scheme}, {"scm", Lang::Scheme},
         {"lisp", Lang::Lisp}, {"cl", Lang::Lisp}, {"commonlisp", Lang::Lisp}};
     auto it = names.find(lower(name));
     return it == names.end() ? Lang::None : it->second;
@@ -1197,7 +1543,9 @@ static Lang langFromPath(const fs::path& p) {
         {".js", Lang::JS}, {".mjs", Lang::JS}, {".cjs", Lang::JS}, {".jsx", Lang::JS},
         {".ts", Lang::TS}, {".mts", Lang::TS}, {".cts", Lang::TS}, {".tsx", Lang::TS},
         {".py", Lang::Python}, {".pyw", Lang::Python}, {".pyi", Lang::Python},
-        {".rs", Lang::Rust},
+        {".rs", Lang::Rust}, {".go", Lang::Go},
+        {".scm", Lang::Scheme}, {".ss", Lang::Scheme}, {".sch", Lang::Scheme}, {".sld", Lang::Scheme},
+        {".sls", Lang::Scheme}, {".sps", Lang::Scheme},
         {".lisp", Lang::Lisp}, {".lsp", Lang::Lisp}, {".cl", Lang::Lisp}, {".asd", Lang::Lisp}};
     auto it = exts.find(lower(p.extension().string()));
     return it == exts.end() ? Lang::None : it->second;
@@ -1217,12 +1565,14 @@ static void usage(const char* prog) {
     std::fprintf(stderr,
         "usage: %s [-s] [-l lang] [file|directory ...]\n"
         "  Counts lines and statements in C, C++, JavaScript, TypeScript, Python,\n"
-        "  Rust and Common Lisp sources. The language comes from the file extension.\n"
+        "  Rust, Go, Common Lisp and Scheme sources. The language comes from the file extension.\n"
         "  Directories are searched recursively; no files (or \"-\") reads stdin.\n"
         "  -s        print only the totals\n"
-        "  -l lang   force the language: c, cpp, js, ts, py, rs, lisp (default for stdin: c)\n"
+        "  -l lang   force the language: c, cpp, js, ts, py, rs, go, lisp, scheme\n"
+        "            (default for stdin: c)\n"
         "Columns: lines, blank, comment(-only) lines, code lines, statements,\n"
-        "         preprocessor directives (C/C++). For Lisp, stmts counts code forms.\n",
+        "         preprocessor directives (C/C++). For Lisp and Scheme, stmts\n"
+        "         counts code forms.\n",
         prog);
 }
 

@@ -17,7 +17,7 @@
 The
 .Nm
 utility counts lines of code and statements in C, C++, JavaScript, TypeScript,
-Python, Rust and Common Lisp source files.
+Python, Rust, Go, Common Lisp and Scheme source files.
 Unlike line counts, statement counts do not change when code is reformatted.
 .Pp
 Each
@@ -43,9 +43,11 @@ which is one of
 .Cm js ,
 .Cm ts ,
 .Cm py ,
-.Cm rs
+.Cm rs ,
+.Cm go ,
+.Cm lisp
 or
-.Cm lisp .
+.Cm scheme .
 By default the language is taken from the file extension, and the standard
 input is treated as C.
 Directory searches still select files by extension.
@@ -141,7 +143,26 @@ blocks do not count.
 .Pp
 Each match arm body that is an expression without braces counts as one.
 Fields, enum variants, match guards and attributes do not count.
-.Ss Counting rules for Common Lisp
+.Ss Counting rules for Go
+Each statement and declaration counts as one, including
+.Ql package
+and each function.
+In a grouped declaration such as
+.Ql import ( ... ) ,
+each entry counts instead of the group.
+.Pp
+Each
+.Ql if ,
+.Ql for ,
+.Ql switch
+and
+.Ql select
+counts as one, but the statements in its header do not.
+.Ql else ,
+plain blocks,
+.Ql case ,
+labels, struct fields and interface methods do not count.
+.Ss Counting rules for Common Lisp and Scheme
 Each list that is code counts as one.
 Quoted data, lambda lists,
 .Ql let
@@ -165,8 +186,12 @@ These file name extensions are recognized, regardless of case:
 .Pa .py .pyw .pyi
 .It Rust
 .Pa .rs
+.It Go
+.Pa .go
 .It Common Lisp
 .Pa .lisp .lsp .cl .asd
+.It Scheme
+.Pa .scm .ss .sch .sld .sls .sps
 .El
 .Sh EXIT STATUS
 .Bl -tag -width "2"
@@ -211,7 +236,8 @@ beyond that statement.
 .It
 A Rust closure body counts only if it is in braces.
 .It
-Unknown Lisp macros are treated as ordinary forms, so every list inside them
+Unknown Lisp and Scheme macros are treated as ordinary forms,
+so every list inside them
 counts.
 .It
 The contents of

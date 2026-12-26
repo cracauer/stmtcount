@@ -3,8 +3,8 @@
 A lines-of-code counter that also counts statements. Unlike line counts,
 statement counts don't change when code is reformatted.
 
-Supported languages: C, C++, JavaScript, TypeScript, Python, Rust and
-Common Lisp.
+Supported languages: C, C++, JavaScript, TypeScript, Python, Rust, Go,
+Common Lisp and Scheme.
 
 ## Build
 
@@ -33,8 +33,8 @@ This installs the program and its manual page, `stmtcount(1)`, under
 - Directories are searched recursively for files with a known extension.
 - With no files, or `-`, it reads standard input.
 - `-s` prints only the totals.
-- `-l lang` forces the language: `c`, `cpp`, `js`, `ts`, `py`, `rs` or
-  `lisp`.
+- `-l lang` forces the language: `c`, `cpp`, `js`, `ts`, `py`, `rs`,
+  `go`, `lisp` or `scheme`.
   Standard input is treated as C unless you set this.
 
 Example:
@@ -80,7 +80,16 @@ preprocessor directives, which are not included in `stmts`.
 - Each match arm body that is an expression without braces.
 - Fields, enum variants, match guards and attributes don't count.
 
-**Common Lisp**
+**Go**
+
+- Each statement and declaration, including `package` and each function. In a
+  grouped declaration such as `import ( ... )`, each entry counts instead of
+  the group.
+- Each `if`, `for`, `switch` and `select`, but not the statements in its header.
+  `else`, plain blocks, `case` and labels don't count.
+- Struct fields and interface methods don't count.
+
+**Common Lisp and Scheme**
 
 - Lisp has no statements, so each list that is code counts as one. Quoted data,
   lambda lists, `let` binding lists, `cond`/`case` clauses and declarations
@@ -97,7 +106,7 @@ approximate:
 - Rust macro input is not examined, so `println!(...)` counts as one statement
   and a `macro_rules!` definition as one item.
 - A Rust closure body counts only if it is in braces.
-- Lisp macros it doesn't know are treated as ordinary forms, so every list
+- Lisp and Scheme macros it doesn't know are treated as ordinary forms, so every list
   inside them counts.
 - The contents of `defclass`, `defstruct` and `define-condition` are not
   examined; each counts as one form.
