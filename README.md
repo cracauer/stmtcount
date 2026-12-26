@@ -13,6 +13,16 @@ Needs a C++17 compiler and nothing else.
 make
 ```
 
+## Install
+
+```sh
+sudo make install
+```
+
+This installs the program and its manual page, `stmtcount(1)`, under
+`/usr/local`. Set `PREFIX` to use another place, for example
+`make install PREFIX=$HOME/.local`. `make uninstall` removes both files.
+
 ## Usage
 
 ```sh

@@ -1,0 +1,189 @@
+.\" Copyright (c) 2026, Martin Cracauer
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 25, 2026
+.Dt STMTCOUNT 1
+.Os
+.Sh NAME
+.Nm stmtcount
+.Nd count lines and statements in source code
+.Sh SYNOPSIS
+.Nm
+.Op Fl s
+.Op Fl l Ar lang
+.Op Ar
+.Nm
+.Fl h
+.Sh DESCRIPTION
+The
+.Nm
+utility counts lines of code and statements in C, C++, JavaScript, TypeScript,
+Python and Common Lisp source files.
+Unlike line counts, statement counts do not change when code is reformatted.
+.Pp
+Each
+.Ar file
+may be a regular file or a directory.
+Directories are searched recursively for files with a known extension.
+If no
+.Ar file
+is given, or if it is
+.Sq - ,
+the standard input is read.
+.Pp
+The options are as follows:
+.Bl -tag -width "-l lang"
+.It Fl h , Fl -help
+Print a usage message and exit.
+.It Fl l Ar lang
+Treat all input as
+.Ar lang ,
+which is one of
+.Cm c ,
+.Cm cpp ,
+.Cm js ,
+.Cm ts ,
+.Cm py
+or
+.Cm lisp .
+By default the language is taken from the file extension, and the standard
+input is treated as C.
+Directory searches still select files by extension.
+.It Fl s
+Print only the totals, not a line for each file.
+.El
+.Pp
+The output has these columns:
+.Bl -tag -width "comment"
+.It Cm lines
+Total number of lines.
+.It Cm blank
+Lines that are empty or contain only white space.
+.It Cm comment
+Lines that contain only comments.
+.It Cm code
+Lines that contain code, with or without a comment.
+.It Cm stmts
+Statements.
+.It Cm pp
+C and C++ preprocessor directives.
+These are not included in
+.Cm stmts .
+.It Cm lang
+Language.
+.It Cm file
+File name.
+.El
+.Pp
+If there is more than one language, a subtotal is printed for each.
+If there is more than one file, a total is printed.
+.Ss Counting rules for C, C++, JavaScript and TypeScript
+Each simple statement or declaration counts as one.
+Empty statements and the semicolons in a
+.Ql for (;;)
+header do not count.
+.Pp
+Each
+.Ql if ,
+.Ql for ,
+.Ql while ,
+.Ql switch ,
+.Ql try
+and
+.Ql catch
+counts as one.
+.Ql else ,
+.Ql do
+and
+.Ql finally
+do not count; a do-while loop counts once.
+.Pp
+Each function, namespace or other braced definition counts as one.
+.Pp
+In JavaScript and TypeScript, statements without semicolons are found using an
+approximation of the automatic semicolon insertion rules.
+.Ss Counting rules for Python
+Each simple statement counts as one, including each part of a line split by
+.Sq \&; .
+Each compound statement header, such as
+.Ql if ,
+.Ql def
+or
+.Ql except ,
+counts as one, except
+.Ql else
+and
+.Ql finally .
+A string standing alone, such as a docstring, is counted as a comment.
+.Ss Counting rules for Common Lisp
+Each list that is code counts as one.
+Quoted data, lambda lists,
+.Ql let
+binding lists,
+.Ql cond
+and
+.Ql case
+clauses, and declarations do not count.
+Init forms inside bindings do.
+.Sh FILES
+These file name extensions are recognized, regardless of case:
+.Bl -tag -width "Common Lisp"
+.It C, C++
+.Pa .c .cc .cpp .cxx .c++ .cp .h .hh .hpp .hxx .h++ .inl .ipp .tpp .txx .ixx
+.Pa .cppm .cu .cuh
+.It JavaScript
+.Pa .js .mjs .cjs .jsx
+.It TypeScript
+.Pa .ts .mts .cts .tsx
+.It Python
+.Pa .py .pyw .pyi
+.It Common Lisp
+.Pa .lisp .lsp .cl .asd
+.El
+.Sh EXIT STATUS
+.Bl -tag -width "2"
+.It 0
+All input was counted.
+.It 1
+At least one file could not be opened or its language was not known.
+The remaining files are still counted.
+.It 2
+The command line was invalid.
+.El
+.Sh EXAMPLES
+Count everything below
+.Pa src :
+.Pp
+.Dl $ stmtcount src
+.Pp
+Print only the totals for two directories:
+.Pp
+.Dl $ stmtcount -s src tests
+.Pp
+Count Python code from the standard input:
+.Pp
+.Dl $ git show HEAD:setup.py | stmtcount -l py
+.Sh SEE ALSO
+.Xr wc 1
+.Sh AUTHORS
+.An Martin Cracauer Aq Mt cracauer@cons.org
+.Sh BUGS
+Source is scanned as tokens and not fully parsed, so some counts are
+approximate:
+.Bl -bullet
+.It
+Text inside JSX or TSX markup can be miscounted.
+.It
+.Ql static struct { ... } a\&;
+in C and C++ counts the declaration twice.
+Without the leading qualifier it is counted correctly.
+.It
+Unknown Lisp macros are treated as ordinary forms, so every list inside them
+counts.
+.It
+The contents of
+.Ql defclass ,
+.Ql defstruct
+and
+.Ql define-condition
+are not examined; each counts as one form.
+.El
